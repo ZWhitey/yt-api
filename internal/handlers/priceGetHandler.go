@@ -3,10 +3,14 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
+	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -193,35 +197,77 @@ func getTransactions(resultChan chan<- int) {
 	resultChan <- userTotal + transTotal
 }
 
-func getMarketPrice(resultChan chan<- int) {
-	url := "https://steamcommunity.com/market/itemordershistogram?country=TW&language=tchinese&currency=30&item_nameid=1&two_factor=0"
+const steamMarketPriceOverviewURL = "https://steamcommunity.com/market/priceoverview/?appid=440&currency=30&market_hash_name=Mann%20Co.%20Supply%20Crate%20Key"
 
-	resp, err := http.Get(url)
+var (
+	steamMarketHTTPClient = &http.Client{Timeout: 10 * time.Second}
+	steamPriceNumberRegex = regexp.MustCompile(`-?\d[\d,]*(?:\.\d+)?`)
+)
+
+func parseSteamPriceToCents(priceStr string) (int, error) {
+	match := steamPriceNumberRegex.FindString(strings.TrimSpace(priceStr))
+	if match == "" {
+		return 0, fmt.Errorf("no numeric price found in %q", priceStr)
+	}
+
+	cleaned := strings.ReplaceAll(match, ",", "")
+	val, err := strconv.ParseFloat(cleaned, 64)
 	if err != nil {
-		log.Println("Error occurred while sending request:", err)
-		resultChan <- botStatusCache.MarketPrice // indicate error to the caller
-		return
+		return 0, fmt.Errorf("invalid price %q: %w", priceStr, err)
+	}
+	if math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
+		return 0, fmt.Errorf("non-positive price %q", priceStr)
+	}
+
+	cents := int(math.Round(val * 100))
+	if cents <= 0 {
+		return 0, fmt.Errorf("rounded price is non-positive for %q", priceStr)
+	}
+
+	return cents, nil
+}
+
+func fetchMarketPrice(client *http.Client, url string) (int, error) {
+	resp, err := client.Get(url)
+	if err != nil {
+		return 0, fmt.Errorf("sending request: %w", err)
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("unexpected HTTP status: %d", resp.StatusCode)
+	}
+
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		log.Println("Error occurred while reading response body:", err)
-		resultChan <- botStatusCache.MarketPrice // indicate error to the caller
-		return
+		return 0, fmt.Errorf("reading response body: %w", err)
 	}
 
-	var item MarketItem
-	err = json.Unmarshal(body, &item)
-	if err != nil {
-		log.Println("Error occurred while unmarshaling JSON:", err)
-		resultChan <- botStatusCache.MarketPrice // indicate error to the caller
-		return
+	var overview MarketPriceOverview
+	if err := json.Unmarshal(body, &overview); err != nil {
+		return 0, fmt.Errorf("unmarshaling JSON: %w", err)
 	}
 
-	price, err := strconv.Atoi(item.LowestSellOrder)
+	if !overview.Success {
+		return 0, fmt.Errorf("steam market API returned success=false")
+	}
+
+	price, err := parseSteamPriceToCents(overview.LowestPrice)
 	if err != nil {
-		log.Println("Error:", err)
+		log.Printf("Error parsing lowest_price (%q): %v; falling back to median_price", overview.LowestPrice, err)
+		price, err = parseSteamPriceToCents(overview.MedianPrice)
+		if err != nil {
+			return 0, fmt.Errorf("parsing lowest_price and median_price (%q): %w", overview.MedianPrice, err)
+		}
+	}
+
+	return price, nil
+}
+
+func getMarketPrice(resultChan chan<- int) {
+	price, err := fetchMarketPrice(steamMarketHTTPClient, steamMarketPriceOverviewURL)
+	if err != nil {
+		log.Println("Error getting market price:", err)
 		resultChan <- botStatusCache.MarketPrice // indicate error to the caller
 		return
 	}

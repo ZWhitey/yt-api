@@ -88,3 +88,10 @@ type MarketItem struct {
 	PricePrefix string `json:"price_prefix"`
 	PriceSuffix string `json:"price_suffix"`
 }
+
+type MarketPriceOverview struct {
+	Success     bool   `json:"success"`
+	LowestPrice string `json:"lowest_price"`
+	Volume      string `json:"volume"`
+	MedianPrice string `json:"median_price"`
+}
